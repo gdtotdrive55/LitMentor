@@ -89,8 +89,8 @@ export async function POST(req: Request) {
     ? createGoogle({ apiKey: geminiApiKey })('gemini-2.5-flash')
     : 'google/gemini-2.5-flash'
 
-  // Buffer the generation so an upstream failure becomes a clean JSON error
-  // for the client instead of an empty stream.
+  // Surface upstream failures as clean JSON errors instead of empty streams.
+  let streamError: unknown
   try {
     const result = streamText({
       model,
@@ -108,13 +108,20 @@ export async function POST(req: Request) {
         '---',
       ].join('\n'),
       temperature: 0.4,
+      // textStream ends silently on an upstream failure, so capture the real
+      // cause here and rethrow it below as a proper JSON error.
+      onError({ error }) {
+        console.log('[v0] streamText error:', error)
+        streamError = error
+      },
     })
 
     const iterator = result.textStream[Symbol.asyncIterator]()
 
-    // Pull the first chunk here so an upstream failure (missing key, quota,
-    // rate limit) is reported as a JSON error instead of an empty stream.
+    // Pull the first chunk so an upstream failure (bad key, denied project,
+    // quota) is reported as a JSON error instead of an empty 200 stream.
     const first = await iterator.next()
+    if (first.done && streamError) throw streamError
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
@@ -128,9 +135,16 @@ export async function POST(req: Request) {
               next = await iterator.next()
             }
           }
+          if (streamError) {
+            controller.enqueue(
+              encoder.encode(
+                '\n\n> The generation was interrupted before it finished. Please try again.',
+              ),
+            )
+          }
           controller.close()
-        } catch (streamError) {
-          console.log('[v0] stream failed mid-generation:', streamError)
+        } catch (midStreamError) {
+          console.log('[v0] stream failed mid-generation:', midStreamError)
           controller.enqueue(
             encoder.encode(
               '\n\n> The generation was interrupted before it finished. Please try again.',
@@ -159,8 +173,11 @@ function describeError(error: unknown): string {
   if (/credit card|customer_verification_required/i.test(message)) {
     return 'The AI provider rejected the request: no GEMINI_API_KEY is configured, and the Vercel AI Gateway fallback needs billing enabled. Add a GEMINI_API_KEY environment variable to fix this.'
   }
-  if (/api key|unauthenticated|unauthorized|permission denied|401|403/i.test(message)) {
-    return 'The AI provider rejected the credentials. Please check that GEMINI_API_KEY is set correctly.'
+  if (/denied access|permission_denied/i.test(message)) {
+    return 'Google denied this API key access to text generation (PERMISSION_DENIED). The key is valid, but the Google Cloud project behind it is not allowed to call the Gemini API. Create a fresh key in Google AI Studio (aistudio.google.com/apikey) on a project with the Generative Language API enabled, then update GEMINI_API_KEY.'
+  }
+  if (/api key not valid|api_key_invalid|invalid authentication|unauthenticated|401/i.test(message)) {
+    return 'Google rejected the API key. Check that GEMINI_API_KEY is a valid Gemini API key from Google AI Studio.'
   }
   if (/quota|rate limit|429|resource_exhausted/i.test(message)) {
     return 'The AI provider is rate limited right now. Please wait a moment and try again.'
