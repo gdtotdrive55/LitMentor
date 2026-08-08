@@ -1,5 +1,4 @@
-import { createGoogle } from '@ai-sdk/google'
-import { streamText } from 'ai'
+import Anthropic from '@anthropic-ai/sdk'
 import {
   ANALYSIS_MODES,
   MAX_INPUT_LENGTH,
@@ -9,6 +8,11 @@ import {
 } from '@/lib/study-options'
 
 export const maxDuration = 60
+
+// AgentRouter's Anthropic-compatible endpoint. The base URL must NOT include
+// /v1 — the Anthropic SDK appends /v1/messages itself. (/v1 on the base URL is
+// reserved for AgentRouter's OpenAI-compatible protocol and fails here.)
+const DEFAULT_BASE_URL = 'https://co.agentrouter.org'
 
 const MODE_INSTRUCTIONS: Record<AnalysisMode, string> = {
   complete: `Produce a COMPLETE STUDY GUIDE. Use these sections as level-2 Markdown headings, and omit any section the input genuinely does not support: Summary, Context, Themes, Characters, Symbols & Imagery, Literary Devices, Quotation Explanations, Critical Interpretation, Exam Questions, Viva Questions, Key Takeaways. Keep each section tight and useful for revision.`,
@@ -80,71 +84,78 @@ export async function POST(req: Request) {
   const selectedStyle = (OUTPUT_STYLES.find((s) => s.value === style)?.value ??
     'easy') as OutputStyle
 
-  // The Gemini key is read only from the server environment and never sent to the client.
-  const geminiApiKey = process.env.GEMINI_API_KEY
+  // Credentials are read only from the server environment. They are never sent
+  // to the client, never logged, and never included in an error message.
+  const apiKey = process.env.AGENTROUTER_API_KEY
+  const model = process.env.AGENTROUTER_MODEL
+  const baseURL = process.env.AGENTROUTER_BASE_URL?.trim() || DEFAULT_BASE_URL
 
-  // With a key, call the Gemini API directly. Without one, fall back to the
-  // Vercel AI Gateway, which serves the same Gemini models on Vercel.
-  const model = geminiApiKey
-    ? createGoogle({ apiKey: geminiApiKey })('gemini-2.5-flash')
-    : 'google/gemini-2.5-flash'
+  const missing = [
+    !apiKey?.trim() && 'AGENTROUTER_API_KEY',
+    !model?.trim() && 'AGENTROUTER_MODEL',
+  ].filter(Boolean) as string[]
 
-  // Surface upstream failures as clean JSON errors instead of empty streams.
-  let streamError: unknown
-  try {
-    const result = streamText({
-      model,
-      system: SYSTEM_PROMPT,
-      prompt: [
-        `Analysis mode: ${selectedMode}`,
-        MODE_INSTRUCTIONS[selectedMode],
-        '',
-        `Output style: ${selectedStyle}`,
-        STYLE_INSTRUCTIONS[selectedStyle],
-        '',
-        "Student's material (poem, quotation, passage, topic, or exam question):",
-        '---',
-        input.trim(),
-        '---',
-      ].join('\n'),
-      temperature: 0.4,
-      // textStream ends silently on an upstream failure, so capture the real
-      // cause here and rethrow it below as a proper JSON error.
-      onError({ error }) {
-        console.log('[v0] streamText error:', error)
-        streamError = error
+  if (missing.length > 0) {
+    return Response.json(
+      {
+        error: `Setup required: ${missing.join(' and ')} ${
+          missing.length > 1 ? 'are' : 'is'
+        } not configured on the server. Add ${
+          missing.length > 1 ? 'these environment variables' : 'this environment variable'
+        } (AGENTROUTER_MODEL must be the exact Claude model ID from your AgentRouter dashboard), then try again.`,
       },
+      { status: 503 },
+    )
+  }
+
+  const client = new Anthropic({
+    // AgentRouter authenticates Anthropic-compatible traffic with a bearer
+    // token; x-api-key is sent too so either accepted scheme works.
+    authToken: apiKey,
+    defaultHeaders: { 'x-api-key': apiKey as string },
+    baseURL,
+    maxRetries: 2,
+    timeout: 55_000,
+  })
+
+  const userPrompt = [
+    `Analysis mode: ${selectedMode}`,
+    MODE_INSTRUCTIONS[selectedMode],
+    '',
+    `Output style: ${selectedStyle}`,
+    STYLE_INSTRUCTIONS[selectedStyle],
+    '',
+    "Student's material (poem, quotation, passage, topic, or exam question):",
+    '---',
+    input.trim(),
+    '---',
+  ].join('\n')
+
+  try {
+    const upstream = await client.messages.create({
+      model: model as string,
+      max_tokens: 8000,
+      temperature: 0.4,
+      system: SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: userPrompt }],
+      stream: true,
     })
-
-    const iterator = result.textStream[Symbol.asyncIterator]()
-
-    // Pull the first chunk so an upstream failure (bad key, denied project,
-    // quota) is reported as a JSON error instead of an empty 200 stream.
-    const first = await iterator.next()
-    if (first.done && streamError) throw streamError
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const encoder = new TextEncoder()
         try {
-          if (!first.done) {
-            controller.enqueue(encoder.encode(first.value))
-            let next = await iterator.next()
-            while (!next.done) {
-              controller.enqueue(encoder.encode(next.value))
-              next = await iterator.next()
+          for await (const event of upstream) {
+            if (
+              event.type === 'content_block_delta' &&
+              event.delta.type === 'text_delta'
+            ) {
+              controller.enqueue(encoder.encode(event.delta.text))
             }
-          }
-          if (streamError) {
-            controller.enqueue(
-              encoder.encode(
-                '\n\n> The generation was interrupted before it finished. Please try again.',
-              ),
-            )
           }
           controller.close()
         } catch (midStreamError) {
-          console.log('[v0] stream failed mid-generation:', midStreamError)
+          console.log('[v0] stream failed mid-generation:', describeError(midStreamError))
           controller.enqueue(
             encoder.encode(
               '\n\n> The generation was interrupted before it finished. Please try again.',
@@ -162,28 +173,35 @@ export async function POST(req: Request) {
       },
     })
   } catch (error) {
-    console.log('[v0] analyze route error:', error)
+    console.log('[v0] analyze route error:', describeError(error))
     return Response.json({ error: describeError(error) }, { status: 502 })
   }
 }
 
 function describeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error ?? '')
+  const status =
+    error instanceof Anthropic.APIError ? error.status : undefined
+  const raw = error instanceof Error ? error.message : String(error ?? '')
+  // Never echo credentials back to the client or the logs.
+  const message = raw.replace(/sk-[A-Za-z0-9_-]{6,}/g, '[redacted]')
 
-  if (/credit card|customer_verification_required/i.test(message)) {
-    return 'The AI provider rejected the request: no GEMINI_API_KEY is configured, and the Vercel AI Gateway fallback needs billing enabled. Add a GEMINI_API_KEY environment variable to fix this.'
+  if (status === 401 || status === 403 || /invalid api key|unauthorized|authentication/i.test(message)) {
+    return 'AgentRouter rejected the credentials. Check that AGENTROUTER_API_KEY is a valid key from your AgentRouter dashboard.'
   }
-  if (/denied access|permission_denied/i.test(message)) {
-    return 'Google denied this API key access to text generation (PERMISSION_DENIED). The key is valid, but the Google Cloud project behind it is not allowed to call the Gemini API. Create a fresh key in Google AI Studio (aistudio.google.com/apikey) on a project with the Generative Language API enabled, then update GEMINI_API_KEY.'
+  if (status === 404 || /model.*(not found|not exist|unavailable)|unknown model/i.test(message)) {
+    return 'AgentRouter does not recognise the configured model. Set AGENTROUTER_MODEL to the exact Claude model ID shown in your AgentRouter dashboard.'
   }
-  if (/api key not valid|api_key_invalid|invalid authentication|unauthenticated|401/i.test(message)) {
-    return 'Google rejected the API key. Check that GEMINI_API_KEY is a valid Gemini API key from Google AI Studio.'
+  if (status === 402 || /insufficient|balance|quota exceeded|credit/i.test(message)) {
+    return 'Your AgentRouter account does not have enough balance or quota for this request. Top up or check your usage limits, then try again.'
   }
-  if (/quota|rate limit|429|resource_exhausted/i.test(message)) {
-    return 'The AI provider is rate limited right now. Please wait a moment and try again.'
+  if (status === 429 || /rate limit/i.test(message)) {
+    return 'AgentRouter is rate limiting requests right now. Please wait a moment and try again.'
   }
-  if (/safety|blocked/i.test(message)) {
-    return 'The provider blocked this request. Try rephrasing or shortening your text.'
+  if (/ENOTFOUND|ECONNREFUSED|fetch failed|timeout|timed out/i.test(message)) {
+    return 'Could not reach AgentRouter. Check that AGENTROUTER_BASE_URL points at the Anthropic-compatible endpoint (no /v1 suffix), then try again.'
+  }
+  if (status && status >= 500) {
+    return 'AgentRouter returned a server error. Please try again in a moment.'
   }
 
   return 'The study guide could not be generated right now. Please try again in a moment.'
