@@ -109,10 +109,9 @@ export async function POST(req: Request) {
   }
 
   const client = new Anthropic({
-    // AgentRouter authenticates Anthropic-compatible traffic with a bearer
-    // token; x-api-key is sent too so either accepted scheme works.
+    // AgentRouter authenticates with a bearer token, so authToken is used
+    // instead of apiKey (which would send Anthropic's x-api-key header).
     authToken: apiKey,
-    defaultHeaders: { 'x-api-key': apiKey as string },
     baseURL,
     maxRetries: 2,
     timeout: 55_000,
