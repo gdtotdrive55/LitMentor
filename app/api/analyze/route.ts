@@ -1,4 +1,3 @@
-import Anthropic from '@anthropic-ai/sdk'
 import {
   ANALYSIS_MODES,
   MAX_INPUT_LENGTH,
@@ -9,10 +8,10 @@ import {
 
 export const maxDuration = 60
 
-// AgentRouter's Anthropic-compatible endpoint. The base URL must NOT include
-// /v1 — the Anthropic SDK appends /v1/messages itself. (/v1 on the base URL is
-// reserved for AgentRouter's OpenAI-compatible protocol and fails here.)
-const DEFAULT_BASE_URL = 'https://co.agentrouter.org'
+// Agnes AI exposes an OpenAI-compatible API, so the base URL includes /v1 and
+// the chat endpoint is appended to it.
+const DEFAULT_BASE_URL = 'https://apihub.agnes-ai.com/v1'
+const DEFAULT_MODEL = 'agnes-2.5-flash'
 
 const MODE_INSTRUCTIONS: Record<AnalysisMode, string> = {
   complete: `Produce a COMPLETE STUDY GUIDE. Use these sections as level-2 Markdown headings, and omit any section the input genuinely does not support: Summary, Context, Themes, Characters, Symbols & Imagery, Literary Devices, Quotation Explanations, Critical Interpretation, Exam Questions, Viva Questions, Key Takeaways. Keep each section tight and useful for revision.`,
@@ -84,38 +83,24 @@ export async function POST(req: Request) {
   const selectedStyle = (OUTPUT_STYLES.find((s) => s.value === style)?.value ??
     'easy') as OutputStyle
 
-  // Credentials are read only from the server environment. They are never sent
-  // to the client, never logged, and never included in an error message.
-  const apiKey = process.env.AGENTROUTER_API_KEY
-  const model = process.env.AGENTROUTER_MODEL
-  const baseURL = process.env.AGENTROUTER_BASE_URL?.trim() || DEFAULT_BASE_URL
+  // The key is read only from the server environment. It is never sent to the
+  // client, never logged, and never included in an error message.
+  const apiKey = process.env.API_KEY?.trim()
+  const model = process.env.AGNES_MODEL?.trim() || DEFAULT_MODEL
+  const baseURL = (process.env.AGNES_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(
+    /\/+$/,
+    '',
+  )
 
-  const missing = [
-    !apiKey?.trim() && 'AGENTROUTER_API_KEY',
-    !model?.trim() && 'AGENTROUTER_MODEL',
-  ].filter(Boolean) as string[]
-
-  if (missing.length > 0) {
+  if (!apiKey) {
     return Response.json(
       {
-        error: `Setup required: ${missing.join(' and ')} ${
-          missing.length > 1 ? 'are' : 'is'
-        } not configured on the server. Add ${
-          missing.length > 1 ? 'these environment variables' : 'this environment variable'
-        } (AGENTROUTER_MODEL must be the exact Claude model ID from your AgentRouter dashboard), then try again.`,
+        error:
+          'Setup required: API_KEY is not configured on the server. Add the API_KEY environment variable with your Agnes AI key, then try again.',
       },
       { status: 503 },
     )
   }
-
-  const client = new Anthropic({
-    // AgentRouter authenticates with a bearer token, so authToken is used
-    // instead of apiKey (which would send Anthropic's x-api-key header).
-    authToken: apiKey,
-    baseURL,
-    maxRetries: 2,
-    timeout: 55_000,
-  })
 
   const userPrompt = [
     `Analysis mode: ${selectedMode}`,
@@ -131,36 +116,98 @@ export async function POST(req: Request) {
   ].join('\n')
 
   try {
-    const upstream = await client.messages.create({
-      model: model as string,
-      max_tokens: 8000,
-      temperature: 0.4,
-      system: SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: userPrompt }],
-      stream: true,
+    const upstream = await fetch(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 8000,
+        temperature: 0.4,
+        stream: true,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+      signal: AbortSignal.timeout(55_000),
     })
+
+    if (!upstream.ok || !upstream.body) {
+      const detail = await upstream.text().catch(() => '')
+      console.log('[v0] upstream error status:', upstream.status)
+      return Response.json(
+        { error: describeHttpError(upstream.status, detail) },
+        { status: 502 },
+      )
+    }
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const encoder = new TextEncoder()
+        const decoder = new TextDecoder()
+        const reader = upstream.body!.getReader()
+        let buffer = ''
+        let sentAnyText = false
+
         try {
-          for await (const event of upstream) {
-            if (
-              event.type === 'content_block_delta' &&
-              event.delta.type === 'text_delta'
-            ) {
-              controller.enqueue(encoder.encode(event.delta.text))
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split('\n')
+            buffer = lines.pop() ?? ''
+
+            for (const line of lines) {
+              const trimmed = line.trim()
+              if (!trimmed.startsWith('data:')) continue
+
+              const payload = trimmed.slice(5).trim()
+              if (!payload || payload === '[DONE]') continue
+
+              let parsed: unknown
+              try {
+                parsed = JSON.parse(payload)
+              } catch {
+                continue
+              }
+
+              const delta = (
+                parsed as {
+                  choices?: { delta?: { content?: unknown } }[]
+                }
+              ).choices?.[0]?.delta
+
+              // Only the answer is forwarded. `reasoning_content` deltas are
+              // the model's private scratchpad and are intentionally skipped.
+              if (typeof delta?.content === 'string' && delta.content.length > 0) {
+                controller.enqueue(encoder.encode(delta.content))
+                sentAnyText = true
+              }
             }
+          }
+
+          if (!sentAnyText) {
+            controller.enqueue(
+              encoder.encode(
+                '> The model returned an empty response. Please try again, or shorten your text.',
+              ),
+            )
           }
           controller.close()
         } catch (midStreamError) {
-          console.log('[v0] stream failed mid-generation:', describeError(midStreamError))
+          console.log('[v0] stream failed mid-generation:', redact(midStreamError))
           controller.enqueue(
             encoder.encode(
               '\n\n> The generation was interrupted before it finished. Please try again.',
             ),
           )
           controller.close()
+        } finally {
+          reader.releaseLock()
         }
       },
     })
@@ -172,35 +219,47 @@ export async function POST(req: Request) {
       },
     })
   } catch (error) {
-    console.log('[v0] analyze route error:', describeError(error))
+    console.log('[v0] analyze route error:', redact(error))
     return Response.json({ error: describeError(error) }, { status: 502 })
   }
 }
 
-function describeError(error: unknown): string {
-  const status =
-    error instanceof Anthropic.APIError ? error.status : undefined
+// Strips anything key-shaped so credentials can never reach logs or the client.
+function redact(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? '')
-  // Never echo credentials back to the client or the logs.
-  const message = raw.replace(/sk-[A-Za-z0-9_-]{6,}/g, '[redacted]')
+  return raw.replace(/sk-[A-Za-z0-9_-]{6,}/g, '[redacted]')
+}
 
-  if (status === 401 || status === 403 || /invalid api key|unauthorized|authentication/i.test(message)) {
-    return 'AgentRouter rejected the credentials. Check that AGENTROUTER_API_KEY is a valid key from your AgentRouter dashboard.'
+function describeHttpError(status: number, detail: string): string {
+  const message = detail.replace(/sk-[A-Za-z0-9_-]{6,}/g, '[redacted]')
+
+  if (status === 401 || status === 403) {
+    return 'The AI provider rejected the credentials. Check that API_KEY holds a valid Agnes AI key.'
   }
-  if (status === 404 || /model.*(not found|not exist|unavailable)|unknown model/i.test(message)) {
-    return 'AgentRouter does not recognise the configured model. Set AGENTROUTER_MODEL to the exact Claude model ID shown in your AgentRouter dashboard.'
+  if (status === 404 || /model/i.test(message)) {
+    return 'The AI provider does not recognise the configured model. Set AGNES_MODEL to a model ID available on your account.'
   }
-  if (status === 402 || /insufficient|balance|quota exceeded|credit/i.test(message)) {
-    return 'Your AgentRouter account does not have enough balance or quota for this request. Top up or check your usage limits, then try again.'
+  if (status === 402 || /insufficient|balance|credit|quota/i.test(message)) {
+    return 'Your Agnes AI account does not have enough balance or quota for this request. Top up or check your usage limits, then try again.'
   }
-  if (status === 429 || /rate limit/i.test(message)) {
-    return 'AgentRouter is rate limiting requests right now. Please wait a moment and try again.'
+  if (status === 429) {
+    return 'The AI provider is rate limiting requests right now. Please wait a moment and try again.'
   }
-  if (/ENOTFOUND|ECONNREFUSED|fetch failed|timeout|timed out/i.test(message)) {
-    return 'Could not reach AgentRouter. Check that AGENTROUTER_BASE_URL points at the Anthropic-compatible endpoint (no /v1 suffix), then try again.'
+  if (status >= 500) {
+    return 'The AI provider returned a server error. Please try again in a moment.'
   }
-  if (status && status >= 500) {
-    return 'AgentRouter returned a server error. Please try again in a moment.'
+
+  return 'The study guide could not be generated right now. Please try again in a moment.'
+}
+
+function describeError(error: unknown): string {
+  const message = redact(error)
+
+  if (/timeout|timed out|aborted|AbortError/i.test(message)) {
+    return 'The request took too long and was stopped. Try a shorter passage or a more specific mode.'
+  }
+  if (/ENOTFOUND|ECONNREFUSED|fetch failed|network/i.test(message)) {
+    return 'Could not reach the AI provider. Check that AGNES_BASE_URL is correct, then try again.'
   }
 
   return 'The study guide could not be generated right now. Please try again in a moment.'
